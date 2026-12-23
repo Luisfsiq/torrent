@@ -1,0 +1,329 @@
+from dataclasses import asdict, dataclass
+import json
+import os
+from pathlib import Path
+import re
+import time
+from uuid import uuid4
+
+import libtorrent as lt
+
+
+FLAGS = lt.torrent_flags
+STATES = lt.torrent_status.states
+RESUME_FLAGS = lt.save_resume_flags_t
+
+
+def atomic_write(path: Path, data: bytes):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_bytes(data)
+    temporary.replace(path)
+
+
+def write_json(path: Path, value):
+    atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+@dataclass(frozen=True)
+class Preferences:
+    folder: str
+    port: int = 49161
+    upload_kib: int = 0
+    connections: int = 320
+    router_mapping: bool = False
+
+    def network(self):
+        return {
+            "listen_interfaces": f"0.0.0.0:{self.port},[::]:{self.port}",
+            "upload_rate_limit": self.upload_kib * 1024,
+            "connections_limit": self.connections,
+            "enable_upnp": self.router_mapping,
+            "enable_natpmp": self.router_mapping,
+        }
+
+
+@dataclass
+class Record:
+    identifier: str
+    name: str
+    folder: str
+    magnet: str = ""
+    paused: bool = False
+
+
+@dataclass
+class Transfer:
+    record: Record
+    handle: lt.torrent_handle | None = None
+    restore_error: str = ""
+    metadata_named: bool = False
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    identifier: str
+    name: str
+    folder: str
+    phase: str = "waiting"
+    progress: float = 0
+    size: int = 0
+    down: int = 0
+    up: int = 0
+    peers: int = 0
+    eta: int | None = None
+    paused: bool = False
+    error: str = ""
+    available: bool = True
+    done: bool = False
+
+
+class Engine:
+    def __init__(self, state_dir: Path, default_folder: Path):
+        self.state_dir = state_dir
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.index = self.state_dir / "transfers.json"
+        self.settings_file = self.state_dir / "settings.json"
+        self.network_file = self.state_dir / "network.dat"
+        self.preferences = Preferences(str(default_folder))
+        if self.settings_file.exists():
+            stored = json.loads(self.settings_file.read_text(encoding="utf-8"))
+            self.preferences = Preferences(**(asdict(self.preferences) | stored))
+
+        self.transfers: dict[str, Transfer] = {}
+        self.by_handle: dict[lt.torrent_handle, str] = {}
+        self.pending: set[str] = set()
+        self.last_save = time.monotonic()
+        self.notice = ""
+        self.session = self._session()
+        if self.index.exists():
+            for item in json.loads(self.index.read_text(encoding="utf-8")):
+                self._restore(Record(**item))
+
+    def _session(self):
+        params = lt.session_params()
+        if self.network_file.exists():
+            try:
+                params = lt.read_session_params(self.network_file.read_bytes())
+            except (RuntimeError, OSError):
+                pass
+        category = lt.alert.category_t
+        params.settings = {
+            **self.preferences.network(),
+            "user_agent": f"Fluxo/1.0 libtorrent/{lt.version}",
+            "download_rate_limit": 0,
+            "connection_speed": 48,
+            "alert_mask": int(category.error_notification | category.status_notification),
+        }
+        return lt.session(params)
+
+    def _file(self, identifier: str, extension: str):
+        return self.state_dir / f"{identifier}.{extension}"
+
+    def _save_index(self):
+        write_json(self.index, [asdict(transfer.record) for transfer in self.transfers.values()])
+
+    def _start(self, record: Record, params: lt.add_torrent_params):
+        params.save_path = record.folder
+        params.flags |= FLAGS.duplicate_is_error
+        params.flags &= ~FLAGS.auto_managed
+        if record.paused:
+            params.flags |= FLAGS.paused
+        else:
+            params.flags &= ~FLAGS.paused
+        params.max_connections = 160
+        handle = self.session.add_torrent(params)
+        if params.ti is not None:
+            record.name = params.ti.name()
+        self.transfers[record.identifier] = Transfer(record, handle, metadata_named=params.ti is not None)
+        self.by_handle[handle] = record.identifier
+        return handle
+
+    def _restore(self, record: Record):
+        resume = self._file(record.identifier, "resume")
+        if resume.exists():
+            try:
+                self._start(record, lt.read_resume_data(resume.read_bytes()))
+                return
+            except (RuntimeError, OSError):
+                pass
+        try:
+            params = (
+                lt.parse_magnet_uri(record.magnet) if record.magnet
+                else lt.load_torrent_file(str(self._file(record.identifier, "torrent")))
+            )
+            self._start(record, params)
+        except (RuntimeError, OSError) as error:
+            self.transfers[record.identifier] = Transfer(record, restore_error=str(error))
+
+    def add_magnet(self, magnet: str):
+        magnet = magnet.strip()
+        if not magnet.lower().startswith("magnet:?"):
+            raise ValueError("Cole um link que comece com magnet:? para adicionar o download.")
+        magnet = "magnet:?" + magnet[8:]
+        try:
+            params = lt.parse_magnet_uri(magnet)
+        except RuntimeError as error:
+            raise ValueError("O link magnet não contém um identificador BitTorrent válido.") from error
+        return self._add(params, magnet=magnet)
+
+    def add_file(self, path: Path):
+        with path.open("rb") as source:
+            data = source.read(32 * 1024 * 1024 + 1)
+        if len(data) > 32 * 1024 * 1024:
+            raise ValueError("O arquivo .torrent ultrapassa 32 MiB de metadados.")
+        try:
+            params = lt.load_torrent_buffer(data)
+        except RuntimeError as error:
+            raise ValueError(f"O arquivo {path.name} não contém um torrent válido.") from error
+        return self._add(params, data=data)
+
+    def _add(self, params: lt.add_torrent_params, magnet="", data: bytes | None = None):
+        hashes = params.info_hashes
+        info_hash = str(hashes.v1 if hashes.has_v1() else hashes.v2)
+        name = params.ti.name() if params.ti else (params.name or f"Torrent {info_hash[:12]}")
+        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)[:72].strip(" .") or "Torrent"
+        if os.path.isreserved(safe_name):
+            safe_name = f"_{safe_name}"
+        folder = Path(self.preferences.folder) / f"{safe_name} [{info_hash[:12]}]"
+        record = Record(uuid4().hex, name, str(folder), magnet)
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        original = self._file(record.identifier, "torrent")
+        if data is not None:
+            atomic_write(original, data)
+        try:
+            handle = self._start(record, params)
+        except RuntimeError as error:
+            original.unlink(missing_ok=True)
+            description = str(error).lower()
+            if "already exists" in description or "duplicate" in description:
+                raise ValueError("Este torrent já está na sua lista de transferências.") from error
+            raise
+        try:
+            self._save_index()
+        except OSError:
+            self.session.remove_torrent(handle)
+            del self.by_handle[handle]
+            del self.transfers[record.identifier]
+            original.unlink(missing_ok=True)
+            raise
+        return record.identifier
+
+    def configure(self, preferences: Preferences):
+        Path(preferences.folder).mkdir(parents=True, exist_ok=True)
+        write_json(self.settings_file, asdict(preferences))
+        self.session.apply_settings(preferences.network())
+        self.preferences = preferences
+
+    def pause(self, identifier: str, paused: bool):
+        transfer = self.transfers[identifier]
+        old_pause = transfer.record.paused
+        transfer.record.paused = paused
+        try:
+            self._save_index()
+        except OSError:
+            transfer.record.paused = old_pause
+            raise
+        if transfer.handle is not None:
+            if paused:
+                transfer.handle.pause()
+            else:
+                transfer.handle.clear_error()
+                transfer.handle.resume()
+
+    def remove(self, identifier: str):
+        remaining = self.transfers.copy()
+        transfer = remaining.pop(identifier)
+        write_json(self.index, [asdict(item.record) for item in remaining.values()])
+        self.transfers = remaining
+        self.pending.discard(identifier)
+        if transfer.handle is not None:
+            del self.by_handle[transfer.handle]
+            self.session.remove_torrent(transfer.handle)
+        for extension in ("torrent", "resume"):
+            self._file(identifier, extension).unlink(missing_ok=True)
+
+    def _request_resume(self, flags):
+        for identifier, transfer in self.transfers.items():
+            if transfer.handle is not None and identifier not in self.pending:
+                transfer.handle.save_resume_data(flags | RESUME_FLAGS.save_info_dict)
+                self.pending.add(identifier)
+
+    def _alerts(self):
+        for alert in self.session.pop_alerts():
+            if isinstance(alert, (lt.save_resume_data_alert, lt.save_resume_data_failed_alert)):
+                identifier = self.by_handle.get(alert.handle)
+                if identifier is None:
+                    continue
+                self.pending.discard(identifier)
+                if isinstance(alert, lt.save_resume_data_alert):
+                    try:
+                        atomic_write(self._file(identifier, "resume"), lt.write_resume_data_buf(alert.params))
+                    except OSError as error:
+                        self.notice = f"Falha ao salvar o progresso: {error}"
+            elif isinstance(alert, (lt.torrent_finished_alert, lt.metadata_received_alert)):
+                identifier = self.by_handle.get(alert.handle)
+                if identifier is not None and identifier not in self.pending:
+                    alert.handle.save_resume_data(RESUME_FLAGS.save_info_dict)
+                    self.pending.add(identifier)
+
+    def poll(self):
+        self._alerts()
+        now = time.monotonic()
+        if now - self.last_save >= 20:
+            self._request_resume(RESUME_FLAGS.only_if_modified)
+            self.last_save = now
+        return [self._snapshot(item) for item in self.transfers.values()]
+
+    def _snapshot(self, transfer: Transfer):
+        record = transfer.record
+        if transfer.handle is None:
+            return Snapshot(record.identifier, record.name, record.folder, "error",
+                            error=transfer.restore_error, available=False)
+        status = transfer.handle.status(0)
+        if status.has_metadata and not transfer.metadata_named:
+            metadata = transfer.handle.torrent_file()
+            if metadata is not None:
+                record.name = metadata.name()
+                transfer.metadata_named = True
+        done = status.is_finished
+        error = status.errc.message() if status.errc.value() else ""
+        phase = "waiting"
+        if error:
+            phase = "error"
+        elif record.paused:
+            phase = "paused"
+        elif status.state in (STATES.checking_files, STATES.checking_resume_data, STATES.queued_for_checking):
+            phase = "checking"
+        elif done:
+            phase = "seeding"
+        elif not status.has_metadata:
+            phase = "metadata"
+        elif status.download_payload_rate:
+            phase = "downloading"
+
+        eta = None
+        if phase == "downloading":
+            eta = max(0, status.total_wanted - status.total_wanted_done) // status.download_payload_rate
+        return Snapshot(
+            record.identifier, record.name, record.folder, phase, status.progress,
+            status.total_wanted, status.download_payload_rate, status.upload_payload_rate,
+            status.num_peers, eta, record.paused, error, True, done,
+        )
+
+    def close(self):
+        self.session.pause()
+        # Drain periodic saves before requesting a final snapshot with a disk flush.
+        self._drain_saves(time.monotonic() + 1)
+        self._request_resume(RESUME_FLAGS.flush_disk_cache)
+        self._drain_saves(time.monotonic() + 4)
+        try:
+            state = self.session.save_state(lt.save_state_flags_t.save_dht_state)
+            atomic_write(self.network_file, lt.bencode(state))
+        except (OSError, RuntimeError) as error:
+            self.notice = f"Falha ao salvar o estado da rede: {error}"
+        self.session = None
+
+    def _drain_saves(self, deadline: float):
+        while self.pending and time.monotonic() < deadline:
+            self.session.wait_for_alert(80)
+            self._alerts()
