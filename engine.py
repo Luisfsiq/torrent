@@ -1,5 +1,6 @@
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -37,6 +38,7 @@ class Preferences:
             "listen_interfaces": f"0.0.0.0:{self.port},[::]:{self.port}",
             "upload_rate_limit": self.upload_kib * 1024,
             "connections_limit": self.connections,
+            "torrent_connect_boost": min(48, self.connections),
             "enable_upnp": self.router_mapping,
             "enable_natpmp": self.router_mapping,
         }
@@ -52,11 +54,48 @@ class Record:
 
 
 @dataclass
+class DownloadTrend:
+    average: float = 0
+    last_sample: float | None = None
+    slow_since: float | None = None
+    next_search: float = 0
+
+    def reset(self):
+        self.average = 0
+        self.last_sample = self.slow_since = None
+
+    def update(self, now: float, rate: int):
+        # Polling also runs on UI actions. Weight samples by elapsed time.
+        if self.last_sample is None or now - self.last_sample > 60:
+            self.average = rate
+            self.slow_since = None
+        elif self.average == 0:
+            self.average = rate
+        else:
+            weight = 1 - math.exp(-(now - self.last_sample) / 30)
+            self.average += (rate - self.average) * weight
+        self.last_sample = now
+
+        if rate and rate >= self.average / 2:
+            self.slow_since = None
+        elif self.slow_since is None:
+            self.slow_since = now
+        elif not rate and now - self.slow_since >= 20:
+            # Start a fresh ETA when data resumes after a stall.
+            self.average = 0
+
+    def needs_search(self, now: float):
+        return (self.slow_since is not None and now - self.slow_since >= 20
+                and now >= self.next_search)
+
+
+@dataclass
 class Transfer:
     record: Record
     handle: lt.torrent_handle | None = None
     restore_error: str = ""
     metadata_named: bool = False
+    trend: DownloadTrend = field(default_factory=DownloadTrend)
 
 
 @dataclass(frozen=True)
@@ -75,6 +114,7 @@ class Snapshot:
     error: str = ""
     available: bool = True
     done: bool = False
+    seeds: int = 0
 
 
 class Engine:
@@ -112,6 +152,13 @@ class Engine:
             "user_agent": f"Fluxo/1.0 libtorrent/{lt.version}",
             "download_rate_limit": 0,
             "connection_speed": 48,
+            # Allow short disk stalls and keep fast, distant peers supplied with requests.
+            "max_queued_disk_bytes": 32 * 1024 * 1024,
+            "max_out_request_queue": 1024,
+            # Let libtorrent replace a small fraction of peers near capacity.
+            "peer_turnover_interval": 90,
+            "peer_turnover_cutoff": 90,
+            "peer_turnover": 4,
             "alert_mask": int(category.error_notification | category.status_notification),
         }
         return lt.session(params)
@@ -130,7 +177,8 @@ class Engine:
             params.flags |= FLAGS.paused
         else:
             params.flags &= ~FLAGS.paused
-        params.max_connections = 160
+        # Also clear the old per-torrent cap stored in resume files.
+        params.max_connections = -1
         handle = self.session.add_torrent(params)
         if params.ti is not None:
             record.name = params.ti.name()
@@ -224,6 +272,7 @@ class Engine:
             transfer.record.paused = old_pause
             raise
         if transfer.handle is not None:
+            transfer.trend.reset()
             if paused:
                 transfer.handle.pause()
             else:
@@ -272,9 +321,22 @@ class Engine:
         if now - self.last_save >= 20:
             self._request_resume(RESUME_FLAGS.only_if_modified)
             self.last_save = now
-        return [self._snapshot(item) for item in self.transfers.values()]
+        return [self._snapshot(item, now) for item in self.transfers.values()]
 
-    def _snapshot(self, transfer: Transfer):
+    def _check_speed(self, transfer: Transfer, status, now: float):
+        trend = transfer.trend
+        trend.update(now, status.download_payload_rate)
+        if not trend.needs_search(now) or status.connect_candidates:
+            return
+        if not status.announcing_to_dht or status.flags & FLAGS.disable_dht:
+            return
+        # Only search when we know the torrent is public. Leave tracker schedules alone.
+        trend.next_search = now + 300
+        metadata = transfer.handle.torrent_file()
+        if metadata is not None and not metadata.priv():
+            transfer.handle.force_dht_announce()
+
+    def _snapshot(self, transfer: Transfer, now: float):
         record = transfer.record
         if transfer.handle is None:
             return Snapshot(record.identifier, record.name, record.folder, "error",
@@ -302,12 +364,17 @@ class Engine:
             phase = "downloading"
 
         eta = None
-        if phase == "downloading":
-            eta = max(0, status.total_wanted - status.total_wanted_done) // status.download_payload_rate
+        if phase in ("waiting", "downloading") and not status.flags & FLAGS.paused:
+            self._check_speed(transfer, status, now)
+            if phase == "downloading":
+                remaining = max(0, status.total_wanted - status.total_wanted_done)
+                eta = int(remaining / max(1, transfer.trend.average))
+        else:
+            transfer.trend.reset()
         return Snapshot(
             record.identifier, record.name, record.folder, phase, status.progress,
             status.total_wanted, status.download_payload_rate, status.upload_payload_rate,
-            status.num_peers, eta, record.paused, error, True, done,
+            status.num_peers, eta, record.paused, error, True, done, status.num_seeds,
         )
 
     def close(self):

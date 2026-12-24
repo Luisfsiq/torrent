@@ -98,7 +98,7 @@ def logo():
 class SpeedHistory(QWidget):
     def __init__(self):
         super().__init__()
-        self.samples = deque([0] * 60, maxlen=60)
+        self.samples = deque(maxlen=60)
         self.setMinimumHeight(37)
         self.setAccessibleName("Gráfico da velocidade de download nos últimos 60 segundos")
 
@@ -106,7 +106,12 @@ class SpeedHistory(QWidget):
         self.samples.append(value)
         self.update()
 
+    def average(self):
+        return sum(self.samples) // len(self.samples) if self.samples else 0
+
     def paintEvent(self, event):
+        if not self.samples:
+            return
         width = self.width() - 2
         bottom = self.height() - 3
         peak = max(max(self.samples), 1) * 1.12
@@ -117,15 +122,16 @@ class SpeedHistory(QWidget):
                 y = bottom * fraction
                 painter.drawLine(QPointF(1, y), QPointF(width + 1, y))
             trace = QPainterPath()
+            start = 60 - len(self.samples)
             for index, value in enumerate(self.samples):
-                point = QPointF(1 + index * width / 59, bottom - value * (bottom - 2) / peak)
+                point = QPointF(1 + (start + index) * width / 59, bottom - value * (bottom - 2) / peak)
                 if index:
                     trace.lineTo(point)
                 else:
                     trace.moveTo(point)
             fill = QPainterPath(trace)
             fill.lineTo(width + 1, bottom)
-            fill.lineTo(1, bottom)
+            fill.lineTo(1 + start * width / 59, bottom)
             fill.closeSubpath()
             gradient = QLinearGradient(0, 0, 0, bottom)
             gradient.setColorAt(0, QColor(85, 223, 179, 100))
@@ -161,6 +167,8 @@ class TransferModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.UserRole and column == 1:
             return item.progress
         if role == Qt.ItemDataRole.ToolTipRole:
+            if column == 5 and not item.error:
+                return f"Pares conectados: {item.peers}\nCom o arquivo completo: {item.seeds}"
             return item.error or item.name
         if role == Qt.ItemDataRole.ForegroundRole and column == 2:
             return QBrush(QColor(STATUS[item.phase][1]))
@@ -360,7 +368,8 @@ class MainWindow(QMainWindow):
         chart_layout = QVBoxLayout(chart_card)
         chart_layout.setContentsMargins(12, 9, 12, 7)
         chart_layout.setSpacing(1)
-        chart_layout.addWidget(label("Download nos últimos 60 s", "caption"))
+        self.chart_title = label("", "caption")
+        chart_layout.addWidget(self.chart_title)
         self.chart = SpeedHistory()
         chart_layout.addWidget(self.chart, 1)
         row.addWidget(chart_card, 3)
@@ -451,6 +460,7 @@ class MainWindow(QMainWindow):
         self.metrics[2].setText(str(sum(item.peers for item in self.items)))
         if sample:
             self.chart.append(download)
+            self.chart_title.setText(f"Média de download ({len(self.chart.samples)} s) · {speed_text(self.chart.average())}")
         active = sum(not item.paused and not item.done and not item.error for item in self.items)
         self.summary.setText(f"{len(self.items)} na lista · {active} em andamento")
         port = self.engine.session.listen_port()

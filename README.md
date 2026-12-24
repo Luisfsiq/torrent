@@ -12,7 +12,16 @@ Cada torrent usa uma subpasta dentro de `Downloads\Fluxo` por padrão. Use **Con
 
 ## Velocidade e conexões
 
-O motor usa libtorrent nativo, TCP e µTP, com descoberta de pares por DHT e PEX quando o torrent permite. O Fluxo inicia sem limite de download e permite ajustar o limite de upload e o número global de conexões. A taxa de transferência depende dos pares disponíveis, da conexão e do disco.
+O Fluxo baixa sem limite de velocidade. O limite de conexões é compartilhado entre os torrents e começa em 320. Uma única transferência pode usar as conexões disponíveis, inclusive ao retomar um download antigo. Perto do limite, o libtorrent pode renovar até 4% dos pares a cada 90 segundos. As filas de pedidos e de gravação têm mais espaço para acomodar conexões rápidas e pequenas pausas do disco.
+
+O motor usa TCP e µTP e descobre pares por DHT e PEX quando o torrent permite. Se o download parar ou ficar abaixo da metade da média recente por 20 segundos e não houver novos pares para tentar, o Fluxo solicita uma busca extra por DHT. Essa busca só ocorre em torrents públicos com metadados e DHT habilitada, com intervalo mínimo de cinco minutos por transferência.
+
+### Como avaliar as oscilações
+
+- Compare a taxa atual em **Download** com a média no gráfico. A média usa até 60 amostras, uma por segundo. O tempo restante usa uma média ponderada por transferência para reduzir saltos na estimativa.
+- Passe o mouse sobre **Pares** na linha do torrent para ver quantos pares conectados têm o arquivo completo. Se apenas um torrent estiver lento, compare com outro bem compartilhado.
+- Se o upload estiver saturado, teste em **Configurações** um limite de 80% da velocidade de envio medida sem transferências. Para 20 Mbps de upload, experimente 1.950 KiB/s. Compare a média por alguns minutos e ajuste conforme o resultado.
+- Comece com o limite padrão de conexões. Se o roteador ficar instável, teste um limite menor. Mais conexões não garantem mais velocidade.
 
 A porta solicitada é `49161` por padrão. A barra inferior mostra a porta de escuta efetiva. O mapeamento automático pelo roteador é opcional e pode ser habilitado nas configurações.
 
@@ -25,6 +34,8 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe flux.py
 ```
+
+Para executar os testes locais, use `.\.venv\Scripts\python.exe -m unittest -v`.
 
 Para gerar o executável:
 
