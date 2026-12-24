@@ -8,6 +8,7 @@ import time
 from uuid import uuid4
 
 import libtorrent as lt
+from security import bound_addresses, start_scan, warning_for
 
 
 FLAGS = lt.torrent_flags
@@ -32,16 +33,43 @@ class Preferences:
     upload_kib: int = 0
     connections: int = 320
     router_mapping: bool = False
+    privacy: bool = False
+    encrypted_only: bool = False
+    vpn: str = ""
+    warn_files: bool = True
+    defender: bool = True
+    stop_finished: bool = True
 
-    def network(self):
-        return {
+    def network(self, addresses=()):
+        mapping = self.router_mapping and not self.privacy and not self.vpn
+        policy = int(lt.enc_policy.forced if self.encrypted_only else lt.enc_policy.enabled)
+        settings = {
             "listen_interfaces": f"0.0.0.0:{self.port},[::]:{self.port}",
             "upload_rate_limit": self.upload_kib * 1024,
             "connections_limit": self.connections,
             "torrent_connect_boost": min(48, self.connections),
-            "enable_upnp": self.router_mapping,
-            "enable_natpmp": self.router_mapping,
+            "enable_upnp": mapping,
+            "enable_natpmp": mapping,
+            "enable_dht": not self.privacy,
+            "enable_lsd": not self.privacy and not self.vpn,
+            "anonymous_mode": self.privacy,
+            "ssrf_mitigation": True,
+            "validate_https_trackers": True,
+            "out_enc_policy": policy,
+            "in_enc_policy": policy,
+            "allowed_enc_level": int(lt.enc_level.rc4 if self.encrypted_only else lt.enc_level.both),
+            "prefer_rc4": self.encrypted_only,
         }
+        if self.vpn:
+            settings.update(
+                listen_interfaces=",".join(f"{ip}:{self.port}" for ip in addresses),
+                outgoing_interfaces=",".join(addresses) or "127.0.0.1",
+                enable_outgoing_tcp=bool(addresses), enable_incoming_tcp=bool(addresses),
+                enable_outgoing_utp=bool(addresses), enable_incoming_utp=bool(addresses),
+                enable_dht=bool(addresses) and not self.privacy,
+                enable_ip_notifier=False, stop_tracker_timeout=0,
+            )
+        return settings
 
 
 @dataclass
@@ -51,6 +79,8 @@ class Record:
     folder: str
     magnet: str = ""
     paused: bool = False
+    completed: bool = False
+    scan: str = ""
 
 
 @dataclass
@@ -96,6 +126,9 @@ class Transfer:
     restore_error: str = ""
     metadata_named: bool = False
     trend: DownloadTrend = field(default_factory=DownloadTrend)
+    warning: str | None = None
+    flushing: float | None = None
+    scan_ready: bool = False
 
 
 @dataclass(frozen=True)
@@ -115,6 +148,8 @@ class Snapshot:
     available: bool = True
     done: bool = False
     seeds: int = 0
+    warning: str = ""
+    scan: str = ""
 
 
 class Engine:
@@ -134,10 +169,17 @@ class Engine:
         self.pending: set[str] = set()
         self.last_save = time.monotonic()
         self.notice = ""
+        self.scanner = None
+        self.scanning = None
+        self.addresses = bound_addresses(self.preferences.vpn)
         self.session = self._session()
         if self.index.exists():
             for item in json.loads(self.index.read_text(encoding="utf-8")):
                 self._restore(Record(**item))
+
+    @property
+    def blocked(self):
+        return bool(self.preferences.vpn and not self.addresses)
 
     def _session(self):
         params = lt.session_params()
@@ -146,9 +188,16 @@ class Engine:
                 params = lt.read_session_params(self.network_file.read_bytes())
             except (RuntimeError, OSError):
                 pass
+        if self.preferences.vpn:
+            # Only IPv4 addresses are selected. Do not allow IPv6 peer fallback.
+            rules = lt.ip_filter()
+            rules.add_rule("::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 1)
+            if self.blocked:
+                rules.add_rule("0.0.0.0", "255.255.255.255", 1)
+            params.ip_filter = rules
         category = lt.alert.category_t
         params.settings = {
-            **self.preferences.network(),
+            **self.preferences.network(self.addresses),
             "user_agent": f"Fluxo/1.0 libtorrent/{lt.version}",
             "download_rate_limit": 0,
             "connection_speed": 48,
@@ -159,9 +208,13 @@ class Engine:
             "peer_turnover_interval": 90,
             "peer_turnover_cutoff": 90,
             "peer_turnover": 4,
-            "alert_mask": int(category.error_notification | category.status_notification),
+            "alert_mask": int(category.error_notification | category.status_notification |
+                              category.storage_notification),
         }
-        return lt.session(params)
+        session = lt.session(params)
+        if self.blocked:
+            session.pause()
+        return session
 
     def _file(self, identifier: str, extension: str):
         return self.state_dir / f"{identifier}.{extension}"
@@ -172,8 +225,13 @@ class Engine:
     def _start(self, record: Record, params: lt.add_torrent_params):
         params.save_path = record.folder
         params.flags |= FLAGS.duplicate_is_error
+        params.flags |= FLAGS.apply_ip_filter
         params.flags &= ~FLAGS.auto_managed
-        if record.paused:
+        if self.preferences.privacy:
+            params.flags |= FLAGS.disable_pex
+        else:
+            params.flags &= ~FLAGS.disable_pex
+        if record.paused or self.blocked:
             params.flags |= FLAGS.paused
         else:
             params.flags &= ~FLAGS.paused
@@ -258,9 +316,35 @@ class Engine:
 
     def configure(self, preferences: Preferences):
         Path(preferences.folder).mkdir(parents=True, exist_ok=True)
+        old = self.preferences
+        restart = (old.privacy != preferences.privacy or old.encrypted_only != preferences.encrypted_only
+                   or old.vpn != preferences.vpn)
         write_json(self.settings_file, asdict(preferences))
-        self.session.apply_settings(preferences.network())
+        if restart:
+            self._restart(preferences, bound_addresses(preferences.vpn))
+        else:
+            self.session.apply_settings(preferences.network(self.addresses))
+            self.preferences = preferences
+        if preferences.stop_finished and not old.stop_finished:
+            for transfer in self.transfers.values():
+                if transfer.record.completed:
+                    transfer.record.paused = True
+                    if transfer.handle is not None:
+                        transfer.handle.pause()
+            self._save_security()
+
+    def _restart(self, preferences, addresses):
+        # A settings update alone leaves existing peer sockets connected.
+        self.close()
+        records = [item.record for item in self.transfers.values()]
+        self.transfers.clear()
+        self.by_handle.clear()
+        self.pending.clear()
         self.preferences = preferences
+        self.addresses = addresses
+        self.session = self._session()
+        for record in records:
+            self._restore(record)
 
     def pause(self, identifier: str, paused: bool):
         transfer = self.transfers[identifier]
@@ -275,7 +359,7 @@ class Engine:
             transfer.trend.reset()
             if paused:
                 transfer.handle.pause()
-            else:
+            elif not self.blocked:
                 transfer.handle.clear_error()
                 transfer.handle.resume()
 
@@ -299,7 +383,12 @@ class Engine:
 
     def _alerts(self):
         for alert in self.session.pop_alerts():
-            if isinstance(alert, (lt.save_resume_data_alert, lt.save_resume_data_failed_alert)):
+            if isinstance(alert, lt.cache_flushed_alert):
+                transfer = self.transfers.get(self.by_handle.get(alert.handle))
+                if transfer and transfer.flushing is not None:
+                    transfer.flushing = None
+                    transfer.scan_ready = True
+            elif isinstance(alert, (lt.save_resume_data_alert, lt.save_resume_data_failed_alert)):
                 identifier = self.by_handle.get(alert.handle)
                 if identifier is None:
                     continue
@@ -316,12 +405,97 @@ class Engine:
                     self.pending.add(identifier)
 
     def poll(self):
+        if self.preferences.vpn:
+            addresses = bound_addresses(self.preferences.vpn)
+            if addresses != self.addresses:
+                self._restart(self.preferences, addresses)
         self._alerts()
+        self._poll_scan()
         now = time.monotonic()
         if now - self.last_save >= 20:
             self._request_resume(RESUME_FLAGS.only_if_modified)
             self.last_save = now
         return [self._snapshot(item, now) for item in self.transfers.values()]
+
+    def _save_security(self):
+        try:
+            self._save_index()
+        except OSError as error:
+            self.notice = f"Não foi possível salvar o estado de segurança. {error}"
+
+    def _poll_scan(self):
+        if self.scanner is None:
+            return
+        code = self.scanner.poll()
+        if code is None:
+            return
+        transfer = self.transfers.get(self.scanning)
+        self.scanner = self.scanning = None
+        if transfer is not None and transfer.record.completed:
+            transfer.record.scan = "finished" if code == 0 else "failed"
+            if code != 0:
+                self.notice = "Confira o Histórico de proteção do Windows. O Defender requer atenção."
+            self._save_security()
+
+    def retry_scan(self, identifier):
+        transfer = self.transfers[identifier]
+        if self.preferences.defender and transfer.record.completed and transfer.record.scan:
+            transfer.record.scan = ""
+            self._save_security()
+
+    def _security(self, transfer, status, now):
+        record = transfer.record
+        if self.preferences.warn_files and status.has_metadata and transfer.warning is None:
+            metadata = transfer.handle.torrent_file()
+            if metadata is not None:
+                transfer.warning = warning_for(metadata)
+                if transfer.warning:
+                    self.notice = "Atenção aos tipos de arquivo. Passe o mouse sobre o nome destacado."
+
+        if not status.is_finished:
+            if record.completed and status.state == STATES.downloading:
+                record.completed = False
+                record.scan = ""
+                transfer.flushing = None
+                transfer.scan_ready = False
+                if self.scanning == record.identifier:
+                    self.scanning = None
+                self._save_security()
+            return ""
+        if status.state not in (STATES.seeding, STATES.finished) or status.errc.value():
+            return ""
+        if not record.completed:
+            record.completed = True
+            if self.preferences.stop_finished and not record.paused:
+                transfer.handle.pause()
+                record.paused = True
+            self._save_security()
+        if self.scanning == record.identifier:
+            return "running"
+        if record.scan:
+            return record.scan
+        if not self.preferences.defender:
+            return "off"
+        # Wait for the disk cache before handing the folder to Defender.
+        try:
+            if transfer.scan_ready and self.scanner is None:
+                transfer.scan_ready = False
+                self.scanner = start_scan(record.folder)
+                self.scanning = record.identifier
+                return "running"
+            if not transfer.scan_ready:
+                if transfer.flushing is None:
+                    transfer.handle.flush_cache()
+                    transfer.flushing = now
+                elif now - transfer.flushing > 120:
+                    raise OSError("Tempo esgotado ao gravar os arquivos.")
+        except (OSError, RuntimeError, ValueError, KeyError) as error:
+            self.notice = f"Verificação indisponível. {error}"
+            transfer.flushing = None
+            record.scan = "failed"
+            self._save_security()
+            return "failed"
+        return "pending"
 
     def _check_speed(self, transfer: Transfer, status, now: float):
         trend = transfer.trend
@@ -347,6 +521,7 @@ class Engine:
             if metadata is not None:
                 record.name = metadata.name()
                 transfer.metadata_named = True
+        scan = self._security(transfer, status, now)
         done = status.is_finished
         error = status.errc.message() if status.errc.value() else ""
         phase = "waiting"
@@ -354,6 +529,8 @@ class Engine:
             phase = "error"
         elif record.paused:
             phase = "paused"
+        elif self.blocked:
+            phase = "blocked"
         elif status.state in (STATES.checking_files, STATES.checking_resume_data, STATES.queued_for_checking):
             phase = "checking"
         elif done:
@@ -375,6 +552,7 @@ class Engine:
             record.identifier, record.name, record.folder, phase, status.progress,
             status.total_wanted, status.download_payload_rate, status.upload_payload_rate,
             status.num_peers, eta, record.paused, error, True, done, status.num_seeds,
+            (transfer.warning or "") if self.preferences.warn_files else "", scan,
         )
 
     def close(self):

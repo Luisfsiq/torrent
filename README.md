@@ -8,7 +8,23 @@ Cliente BitTorrent para Windows de 64 bits, com interface em português. A inter
 2. Clique em **Arquivo .torrent**, arraste os arquivos para a janela ou cole um **Link magnet**.
 3. Acompanhe o progresso e a velocidade. Use **Pausar** e **Retomar** para controlar cada transferência. Selecionar **Remover** retira a transferência da lista e preserva os arquivos no disco.
 
-Cada torrent usa uma subpasta dentro de `Downloads\Fluxo` por padrão. Use **Configurações** para escolher a pasta dos próximos downloads. Use **Abrir pasta** para localizar os arquivos da transferência selecionada. O Fluxo salva o progresso em `%LOCALAPPDATA%\Fluxo` e retoma as transferências ativas ao reabrir. As transferências concluídas continuam compartilhando enquanto estão ativas.
+Cada torrent usa uma subpasta dentro de `Downloads\Fluxo` por padrão. Use **Configurações** para escolher a pasta dos próximos downloads. Use **Abrir pasta** para localizar os arquivos da transferência selecionada. O Fluxo salva o progresso em `%LOCALAPPDATA%\Fluxo` e retoma as transferências ativas ao reabrir.
+
+## Segurança
+
+Em **Configurações → Segurança**, as três opções de arquivos vêm ativadas. Elas também se aplicam às transferências antigas quando o Fluxo reconhece a conclusão pela primeira vez.
+
+- **Avisos de arquivos** destacam o nome em amarelo quando os metadados indicam extensões de risco ou nomes suspeitos. Passe o mouse sobre o nome para ver exemplos. O Fluxo pede confirmação antes de abrir a pasta da transferência. A lista de extensões é parcial e não examina o conteúdo de arquivos compactados.
+- **Microsoft Defender** verifica uma pasta de cada vez, após a gravação do download. A coluna **Defender** mostra o andamento. **Concluída** também pode significar que o antivírus já tratou uma ameaça. **Atenção** indica falha ou ação necessária. Consulte **Segurança do Windows → Proteção contra vírus e ameaças → Histórico de proteção**. Para repetir a verificação, clique duas vezes no resultado. A ausência de alertas não garante a segurança do conteúdo.
+- **Pausar o compartilhamento ao concluir** pausa a transferência assim que o Fluxo detecta a conclusão. Ainda pode haver upload durante o download e até a pausa. Para voltar a compartilhar, selecione a transferência e clique em **Retomar**.
+
+As três opções de rede são independentes e vêm desligadas.
+
+- **Modo de privacidade** reduz a identificação do cliente e desativa DHT, troca de pares (PEX), descoberta local e mapeamento automático de portas. Links magnet sem rastreadores podem ficar sem pares. O endereço IP continua visível aos participantes da transferência.
+- **Exigir criptografia** restringe as conexões entre pares ao modo criptografado do protocolo BitTorrent (MSE/RC4). Esse mecanismo é limitado, pode reduzir a velocidade e não protege todo o tráfego, como consultas DNS ou anúncios a rastreadores.
+- **Usar somente o adaptador selecionado** vincula as conexões do libtorrent aos endereços IPv4 ativos do adaptador escolhido e bloqueia pares IPv6. Conecte a VPN antes de abrir o Fluxo pela primeira vez, pois downloads antigos podem retomar antes da configuração. Selecione o adaptador virtual da VPN e salve. O rodapé mostra o adaptador. Se ele desaparecer ou perder o IPv4, o Fluxo suspende a rede e aguarda seu retorno. Pausas manuais são preservadas. Se o adaptador for renomeado ou reinstalado, talvez seja necessário selecioná-lo de novo.
+
+O Fluxo verifica o adaptador aproximadamente a cada segundo. Ele não valida se o túnel continua ativo com o adaptador disponível, nem controla o DNS do Windows ou o roteamento do sistema. Mantenha o bloqueio de rede da VPN (kill switch) ativado. A vinculação também desliga a descoberta local e o mapeamento automático de portas.
 
 ## Velocidade e conexões
 

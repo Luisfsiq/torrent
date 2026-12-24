@@ -11,6 +11,7 @@ from engine import Engine, Preferences, Record, Transfer
 class DownloadTests(unittest.TestCase):
     def setUp(self):
         self.engine = Engine.__new__(Engine)
+        self.engine.preferences = Preferences("folder", warn_files=False)
         handle = Mock()
         handle.torrent_file.return_value.priv.return_value = False
         self.transfer = Transfer(Record("id", "test", "folder"), handle, metadata_named=True)
@@ -82,8 +83,8 @@ class NetworkTests(unittest.TestCase):
     def test_native_session_and_resume_with_old_limit(self):
         network = Preferences.network
 
-        def local(preferences):
-            return network(preferences) | {
+        def local(preferences, addresses=()):
+            return network(preferences, addresses) | {
                 "listen_interfaces": "127.0.0.1:0", "enable_dht": False, "enable_lsd": False,
             }
 

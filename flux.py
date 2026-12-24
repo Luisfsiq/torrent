@@ -1,4 +1,5 @@
 from collections import deque
+from html import escape
 from pathlib import Path
 import sys
 
@@ -11,17 +12,19 @@ from PySide6.QtGui import (
     QPainter, QPainterPath, QPen, QPixmap, QShortcut,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QDialog, QDialogButtonBox,
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QPushButton, QSizePolicy, QSpinBox, QStackedWidget,
-    QStyledItemDelegate, QTableView, QVBoxLayout, QWidget,
+    QStyledItemDelegate, QTableView, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from engine import Engine, Preferences, Snapshot
 from flux_style import STYLE
+from security import adapters
 
 
 STATUS = {
+    "blocked": ("Aguardando VPN", "#e2be7f"),
     "waiting": ("Buscando pares", "#a2b7bd"),
     "metadata": ("Buscando metadados", "#a2b7bd"),
     "checking": ("Verificando", "#e2be7f"),
@@ -29,6 +32,16 @@ STATUS = {
     "seeding": ("Compartilhando", "#95d3fb"),
     "paused": ("Pausado", "#e2be7f"),
     "error": ("Erro", "#ff9d9d"),
+}
+
+SCANS = {
+    "": ("—", ""),
+    "off": ("Desativado", "Verificação automática desativada."),
+    "pending": ("Na fila", "Aguardando gravação ou outra verificação."),
+    "running": ("Verificando", "O Microsoft Defender está verificando esta pasta."),
+    "finished": ("Concluída", "Verificação concluída. Consulte o Histórico de proteção do Windows "
+                              "para ver possíveis ações. Clique duas vezes para verificar de novo."),
+    "failed": ("Atenção", "Falha ou ação necessária. Consulte o Histórico de proteção do Windows."),
 }
 
 
@@ -59,6 +72,7 @@ def eta_text(seconds: int | None):
 
 def label(value, name=None):
     widget = QLabel(value)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
     if name:
         widget.setObjectName(name)
     return widget
@@ -142,7 +156,7 @@ class SpeedHistory(QWidget):
 
 
 class TransferModel(QAbstractTableModel):
-    HEADERS = ("Nome", "Progresso", "Estado", "Tamanho", "Download", "Pares", "Tempo restante")
+    HEADERS = ("Nome", "Progresso", "Estado", "Tamanho", "Download", "Pares", "Tempo restante", "Defender")
 
     def __init__(self):
         super().__init__()
@@ -167,16 +181,26 @@ class TransferModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.UserRole and column == 1:
             return item.progress
         if role == Qt.ItemDataRole.ToolTipRole:
+            if column == 7:
+                detail = SCANS[item.scan][1]
+                if item.scan == "failed":
+                    detail += " Clique duas vezes para tentar de novo."
+                return detail
             if column == 5 and not item.error:
                 return f"Pares conectados: {item.peers}\nCom o arquivo completo: {item.seeds}"
-            return item.error or item.name
+            detail = "\n\n".join(filter(None, (item.error or item.name, item.warning)))
+            return "<qt>" + escape(detail).replace("\n", "<br>") + "</qt>"
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if (column == 0 and item.warning) or (column == 7 and item.scan == "failed"):
+                return QBrush(QColor("#f5be72"))
         if role == Qt.ItemDataRole.ForegroundRole and column == 2:
             return QBrush(QColor(STATUS[item.phase][1]))
         if role == Qt.ItemDataRole.DisplayRole:
             return (
-                item.name, f"{item.progress:.0%}", STATUS[item.phase][0],
+                ("⚠ " if item.warning else "") + item.name, f"{item.progress:.0%}", STATUS[item.phase][0],
                 size_text(item.size) if item.size or item.done else "—",
                 speed_text(item.down) if item.down else "—", str(item.peers), eta_text(item.eta),
+                SCANS[item.scan][0],
             )[column]
         return None
 
@@ -218,9 +242,17 @@ class SettingsDialog(QDialog):
     def __init__(self, preferences: Preferences, parent):
         super().__init__(parent)
         self.setWindowTitle("Configurações")
-        self.setMinimumWidth(560)
-        layout = QFormLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
+        self.setMinimumWidth(600)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 18, 18, 16)
+        outer.setSpacing(16)
+        tabs = QTabWidget()
+        tabs.setUsesScrollButtons(False)
+        outer.addWidget(tabs)
+        general = QWidget()
+        tabs.addTab(general, "Geral")
+        layout = QFormLayout(general)
+        layout.setContentsMargins(16, 20, 16, 20)
         layout.setVerticalSpacing(13)
 
         self.folder = QLineEdit(preferences.folder)
@@ -245,12 +277,62 @@ class SettingsDialog(QDialog):
         self.mapping = QCheckBox("Tentar abrir a porta no roteador via UPnP ou NAT-PMP")
         self.mapping.setChecked(preferences.router_mapping)
         layout.addRow("Acesso de entrada", self.mapping)
+
+        security = QWidget()
+        tabs.addTab(security, "Segurança")
+        options = QVBoxLayout(security)
+        options.setContentsMargins(16, 14, 16, 16)
+        options.setSpacing(9)
+
+        def option(text, checked):
+            control = QCheckBox(text)
+            control.setChecked(checked)
+            options.addWidget(control)
+            return control
+
+        def hint(text):
+            detail = label(text, "caption")
+            detail.setWordWrap(True)
+            options.addWidget(detail)
+
+        options.addWidget(label("Arquivos", "section"))
+        self.warn_files = option("Avisar sobre executáveis, scripts e nomes suspeitos", preferences.warn_files)
+        self.defender = option("Verificar a pasta com o Microsoft Defender ao concluir", preferences.defender)
+        self.stop_finished = option("Pausar o compartilhamento ao concluir", preferences.stop_finished)
+        options.addSpacing(5)
+        options.addWidget(label("Rede", "section"))
+        self.privacy = option("Modo de privacidade", preferences.privacy)
+        hint("Reduz a identificação do cliente e desativa DHT, PEX, descoberta local e abertura de "
+             "portas. Links sem rastreadores podem não iniciar. Seu IP continua visível aos pares.")
+        self.encrypted_only = option("Exigir criptografia do protocolo entre pares", preferences.encrypted_only)
+        hint("Pode reduzir a velocidade e o número de pares. A criptografia do BitTorrent é limitada.")
+        self.vpn = option("Usar somente o adaptador selecionado (VPN)", bool(preferences.vpn))
+        self.interface = QComboBox()
+        self.interface.setAccessibleName("Adaptador da VPN")
+        self.interface.addItem("Escolha o adaptador da sua VPN…", "")
+        for adapter in sorted(adapters(), key=lambda a: (not a.addresses, a.name)):
+            state = "disponível" if adapter.addresses else "sem IPv4 ativo"
+            self.interface.addItem(f"{adapter.name} · {state}", adapter.key)
+        if preferences.vpn and self.interface.findData(preferences.vpn) < 0:
+            self.interface.addItem(f"{preferences.vpn.partition('|')[2]} · ausente", preferences.vpn)
+        self.interface.setCurrentIndex(self.interface.findData(preferences.vpn))
+        options.addWidget(self.interface)
+        hint("O Fluxo aguarda se o adaptador perder o IPv4. Confirme que selecionou a VPN e mantenha "
+             "o bloqueio de rede (kill switch) dela ligado. O Fluxo não verifica o estado do túnel.")
+        options.addStretch()
+        self.vpn.toggled.connect(self.update_network_options)
+        self.privacy.toggled.connect(self.update_network_options)
+        self.update_network_options()
         controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         controls.button(QDialogButtonBox.StandardButton.Save).setText("Salvar")
         controls.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
         controls.accepted.connect(self.accept)
         controls.rejected.connect(self.reject)
-        layout.addRow(controls)
+        outer.addWidget(controls)
+
+    def update_network_options(self):
+        self.interface.setEnabled(self.vpn.isChecked())
+        self.mapping.setEnabled(not (self.vpn.isChecked() or self.privacy.isChecked()))
 
     def choose_folder(self):
         selected = QFileDialog.getExistingDirectory(self, "Pasta para novos downloads", self.folder.text())
@@ -261,8 +343,16 @@ class SettingsDialog(QDialog):
         folder = Path(self.folder.text().strip()).expanduser()
         if not folder.is_absolute():
             raise ValueError("Informe um caminho absoluto para a pasta de downloads.")
-        return Preferences(str(folder), self.port.value(), self.upload.value(),
-                           self.connections.value(), self.mapping.isChecked())
+        if self.vpn.isChecked() and not self.interface.currentData():
+            raise ValueError("Escolha o adaptador da VPN na aba Segurança.")
+        return Preferences(
+            str(folder), self.port.value(), self.upload.value(), self.connections.value(),
+            router_mapping=self.mapping.isChecked(), privacy=self.privacy.isChecked(),
+            encrypted_only=self.encrypted_only.isChecked(),
+            vpn=self.interface.currentData() if self.vpn.isChecked() else "",
+            warn_files=self.warn_files.isChecked(), defender=self.defender.isChecked(),
+            stop_finished=self.stop_finished.isChecked(),
+        )
 
 
 class MainWindow(QMainWindow):
@@ -412,12 +502,12 @@ class MainWindow(QMainWindow):
         header.setMinimumSectionSize(42)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for column, width in enumerate((120, 138, 83, 84, 51, 110), start=1):
+        for column, width in enumerate((110, 133, 83, 88, 51, 110, 98), start=1):
             header.resizeSection(column, width)
         self.progress_delegate = ProgressDelegate(self.table)
         self.table.setItemDelegateForColumn(1, self.progress_delegate)
         self.table.selectionModel().selectionChanged.connect(self._update_actions)
-        self.table.doubleClicked.connect(lambda _: self.open_selected())
+        self.table.doubleClicked.connect(self.activate_item)
         self.stack.addWidget(self.table)
 
         empty = QWidget(objectName="empty")
@@ -461,10 +551,19 @@ class MainWindow(QMainWindow):
         if sample:
             self.chart.append(download)
             self.chart_title.setText(f"Média de download ({len(self.chart.samples)} s) · {speed_text(self.chart.average())}")
-        active = sum(not item.paused and not item.done and not item.error for item in self.items)
+        active = sum(not item.paused and not item.done and not item.error and item.phase != "blocked"
+                     for item in self.items)
         self.summary.setText(f"{len(self.items)} na lista · {active} em andamento")
         port = self.engine.session.listen_port()
-        self.network.setText(f"●  Porta de escuta {port}" if port else "○  Aguardando porta de escuta")
+        network = f"●  Porta de escuta {port}" if port else "○  Aguardando porta de escuta"
+        if self.engine.blocked:
+            network = "⏸  Rede bloqueada · aguardando adaptador da VPN"
+        elif self.engine.preferences.vpn:
+            network += " · " + self.engine.preferences.vpn.partition("|")[2]
+        self.network.setText(network)
+        style = "color: #f5be72" if self.engine.blocked else ""
+        if self.network.styleSheet() != style:
+            self.network.setStyleSheet(style)
         if self.engine.notice:
             self.show_feedback(self.engine.notice)
             self.engine.notice = ""
@@ -477,9 +576,10 @@ class MainWindow(QMainWindow):
         query = self.search.text().strip().casefold()
         groups = (
             self.items,
-            [item for item in self.items if not item.paused and not item.done and not item.error],
+            [item for item in self.items if not item.paused and not item.done and not item.error
+             and item.phase != "blocked"],
             [item for item in self.items if item.done],
-            [item for item in self.items if item.paused],
+            [item for item in self.items if item.paused or item.phase == "blocked"],
         )
         visible = [item for item in groups[position] if query in item.name.casefold()]
         self.model.update_rows(visible)
@@ -604,9 +704,37 @@ class MainWindow(QMainWindow):
         except OSError as error:
             QMessageBox.warning(self, "Não foi possível abrir a pasta", str(error))
 
+    def activate_item(self, index):
+        if index.column() == 7:
+            item = self.model.rows[index.row()]
+            if not self.engine.preferences.defender:
+                self.show_feedback("Ative o Defender em Configurações → Segurança.")
+            elif item.scan in ("finished", "failed"):
+                self.engine.retry_scan(item.identifier)
+                self.refresh(sample=False)
+            else:
+                self.show_feedback(SCANS[item.scan][1] or "A verificação começa ao concluir o download.")
+            return
+        self.open_selected()
+
     def open_selected(self):
         item = self.selected()
         if item:
+            warnings = [item.warning] if item.warning else []
+            if item.scan in ("pending", "running", "failed"):
+                warnings.append(SCANS[item.scan][1])
+            if warnings:
+                dialog = QMessageBox(self)
+                dialog.setWindowTitle("Atenção ao abrir a pasta")
+                dialog.setIcon(QMessageBox.Icon.Warning)
+                dialog.setTextFormat(Qt.TextFormat.PlainText)
+                dialog.setText("\n\n".join(warnings))
+                proceed = dialog.addButton("Abrir pasta", QMessageBox.ButtonRole.AcceptRole)
+                cancel = dialog.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
+                dialog.setDefaultButton(cancel)
+                dialog.exec()
+                if dialog.clickedButton() != proceed:
+                    return
             self._open_folder(Path(item.folder))
 
     def open_downloads(self):
@@ -617,6 +745,7 @@ class MainWindow(QMainWindow):
         while dialog.exec() == QDialog.DialogCode.Accepted:
             try:
                 self.engine.configure(dialog.preferences())
+                self.refresh(sample=False)
             except (OSError, RuntimeError, ValueError) as error:
                 QMessageBox.warning(dialog, "Não foi possível salvar as configurações", str(error))
             else:

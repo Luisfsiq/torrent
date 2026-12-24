@@ -28,7 +28,15 @@ QPushButton[nav='true'] { text-align: left; border: 1px solid transparent; color
 QWidget#sidebar QPushButton[nav='true']:hover { color: #ecf9f5; background: #21323a; }
 QWidget#sidebar QPushButton[nav='true']:checked { color: #8bf3cf; background: #203a37; border-color: #2c4b45; }
 QWidget#sidebar QPushButton[nav='true']:focus { border-color: #75edc5; }
-QLineEdit, QSpinBox { color: #eef7f5; background: #121b21; border: 1px solid #34484f;
+QTabWidget::pane { border: 1px solid #31444b; border-radius: 7px; }
+QTabBar::tab { padding: 9px 18px; color: #afc2c7; border-bottom: 2px solid #31444b; }
+QTabBar::tab:selected { color: #77ecc2; border-bottom-color: #77ecc2; }
+QCheckBox { spacing: 8px; }
+QCheckBox::indicator:unchecked { background: #1c2a31; border: 1px solid #728a93; border-radius: 3px; }
+QCheckBox::indicator:checked { background: #77ecc2; border: 1px solid #77ecc2; border-radius: 3px; }
+QCheckBox::indicator { width: 14px; height: 14px; }
+QCheckBox:disabled, QComboBox:disabled { color: #819198; }
+QLineEdit, QSpinBox, QComboBox { color: #eef7f5; background: #121b21; border: 1px solid #34484f;
                       border-radius: 6px; padding: 6px 8px; selection-background-color: #286356; }
 QTableView { background: #172127; alternate-background-color: #18242a; border: 0;
              border-radius: 9px; color: #e7eff0; gridline-color: #273740;
