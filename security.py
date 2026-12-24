@@ -1,12 +1,100 @@
 """Local checks for the Windows client. No file names are passed to a shell."""
 from dataclasses import dataclass
-from ipaddress import IPv4Address
+from ipaddress import ip_address
 import os
 from pathlib import Path, PureWindowsPath
+import stat
 import subprocess
 import unicodedata
+from urllib.parse import parse_qsl
 
+import libtorrent as lt
 from PySide6.QtNetwork import QNetworkInterface
+
+
+INVALID_PATH = "Transferência bloqueada. Caminho de arquivo inválido ou inseguro."
+
+
+def check_component(name):
+    if isinstance(name, bytes):
+        name = name.decode("utf-8", errors="replace")
+    if (not isinstance(name, str) or not name or name in (".", "..")
+            or "/" in name or "\\" in name or ":" in name or os.path.isreserved(name)):
+        raise ValueError(INVALID_PATH)
+
+
+def check_magnet(uri):
+    for key, value in parse_qsl(uri[8:], max_num_fields=4096):
+        if key.casefold() == "dn":
+            check_component(value)
+
+
+def check_destination(folder, parts=()):
+    path = Path(folder)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(INVALID_PATH)
+    for part in parts:
+        check_component(part)
+    for part in (None, *parts):
+        if part is not None:
+            path /= part
+        try:
+            entry = path.lstat()
+        except FileNotFoundError:
+            break
+        if (stat.S_ISLNK(entry.st_mode) or entry.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+                or (stat.S_ISREG(entry.st_mode) and entry.st_nlink > 1)):
+            raise ValueError(INVALID_PATH)
+
+
+def check_metadata(metadata, folder):
+    # libtorrent may normalize the file names. Inspect the original info dictionary too.
+    info = lt.bdecode(metadata.info_section())
+    if not isinstance(info, dict):
+        raise ValueError(INVALID_PATH)
+
+    def check_attrs(entry):
+        if not isinstance(entry, dict) or b"symlink path" in entry:
+            raise ValueError(INVALID_PATH)
+        attrs = entry.get(b"attr", b"")
+        if not isinstance(attrs, bytes) or b"l" in attrs:
+            raise ValueError(INVALID_PATH)
+
+    check_attrs(info)
+    for key in (b"name", b"name.utf-8"):
+        if key in info:
+            check_component(info[key])
+    entries = info.get(b"files", [])
+    if not isinstance(entries, list):
+        raise ValueError(INVALID_PATH)
+    for entry in entries:
+        check_attrs(entry)
+        for key in (b"path", b"path.utf-8"):
+            if key in entry:
+                parts = entry[key]
+                if not isinstance(parts, list) or not parts:
+                    raise ValueError(INVALID_PATH)
+                for part in parts:
+                    check_component(part)
+    trees = [info[b"file tree"]] if b"file tree" in info else []
+    while trees:
+        node = trees.pop()
+        if not isinstance(node, dict):
+            raise ValueError(INVALID_PATH)
+        for key, child in node.items():
+            if key == b"":
+                check_attrs(child)
+            else:
+                check_component(key)
+                trees.append(child)
+    files = metadata.files()
+    for index in range(files.num_files()):
+        if files.file_flags(index) & lt.file_storage.flag_symlink:
+            raise ValueError(INVALID_PATH)
+        path = PureWindowsPath(files.file_path(index))
+        if path.anchor or not path.parts:
+            raise ValueError(INVALID_PATH)
+        check_destination(folder, path.parts)
 
 
 RISKY = frozenset("""
@@ -44,6 +132,23 @@ class Adapter:
     name: str
     addresses: tuple[str, ...]
 
+    @property
+    def families(self):
+        return " + ".join(sorted({f"IPv{ip_address(ip).version}" for ip in self.addresses}))
+
+
+def usable_address(text):
+    if "%" in text:
+        return None
+    try:
+        ip = ip_address(text)
+    except ValueError:
+        return None
+    if (ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_multicast
+            or ip.is_reserved or (ip.version == 6 and ip.ipv4_mapped is not None)):
+        return None
+    return str(ip)
+
 
 def adapters():
     flag = QNetworkInterface.InterfaceFlag
@@ -55,9 +160,9 @@ def adapters():
         addresses = []
         if flags & flag.IsUp and flags & flag.IsRunning:
             for entry in interface.addressEntries():
-                ip = IPv4Address(entry.ip().toIPv4Address())
-                if not (ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_multicast):
-                    addresses.append(str(ip))
+                ip = usable_address(entry.ip().toString())
+                if ip:
+                    addresses.append(ip)
         name = interface.humanReadableName()
         result.append(Adapter(f"{interface.name()}|{name}", name, tuple(sorted(set(addresses)))))
     return result

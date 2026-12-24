@@ -11,6 +11,7 @@ QLabel#metric { color: #eff8f4; font-size: 25px; font-weight: 650; }
 QLabel#downloadMetric { color: #75edc5; font-size: 25px; font-weight: 650; }
 QLabel#emptyIcon { color: #79e9c3; font-size: 26px; font-weight: 600; }
 QLabel#ready { color: #75edc5; font-size: 12px; }
+QLabel#warning { color: #f5be72; font-weight: 600; }
 QFrame#card, QStackedWidget#queue { background: #172127; border: 1px solid #28383e; border-radius: 10px; }
 QFrame#card QLabel, QWidget#empty, QWidget#empty QLabel { background: transparent; }
 QFrame#footer { border-top: 1px solid #27353c; }
@@ -36,7 +37,7 @@ QCheckBox::indicator:unchecked { background: #1c2a31; border: 1px solid #728a93;
 QCheckBox::indicator:checked { background: #77ecc2; border: 1px solid #77ecc2; border-radius: 3px; }
 QCheckBox::indicator { width: 14px; height: 14px; }
 QCheckBox:disabled, QComboBox:disabled { color: #819198; }
-QLineEdit, QSpinBox, QComboBox { color: #eef7f5; background: #121b21; border: 1px solid #34484f;
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox { color: #eef7f5; background: #121b21; border: 1px solid #34484f;
                       border-radius: 6px; padding: 6px 8px; selection-background-color: #286356; }
 QTableView { background: #172127; alternate-background-color: #18242a; border: 0;
              border-radius: 9px; color: #e7eff0; gridline-color: #273740;

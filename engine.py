@@ -8,7 +8,8 @@ import time
 from uuid import uuid4
 
 import libtorrent as lt
-from security import bound_addresses, start_scan, warning_for
+from security import (INVALID_PATH, bound_addresses, check_component, check_destination,
+                      check_magnet, check_metadata, start_scan, warning_for)
 
 
 FLAGS = lt.torrent_flags
@@ -26,6 +27,10 @@ def write_json(path: Path, value):
     atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
+def share_ratio(status):
+    return status.all_time_upload / max(1, status.all_time_download or status.total_wanted)
+
+
 @dataclass(frozen=True)
 class Preferences:
     folder: str
@@ -34,17 +39,37 @@ class Preferences:
     connections: int = 320
     router_mapping: bool = False
     privacy: bool = False
-    encrypted_only: bool = False
+    encryption: str = "prefer"
     vpn: str = ""
     warn_files: bool = True
     defender: bool = True
     stop_finished: bool = True
+    seed_ratio: float = 0
+    strict_port: bool = False
+
+    @classmethod
+    def from_settings(cls, default_folder, stored):
+        stored = dict(stored)
+        stored.setdefault("folder", str(default_folder))
+        if "encrypted_only" in stored:
+            stored.setdefault("encryption", "require" if stored.pop("encrypted_only") else "prefer")
+        return cls(**stored)
+
+    def __post_init__(self):
+        if self.encryption not in ("off", "prefer", "require"):
+            raise ValueError("Modo de criptografia inválido.")
+        if not 1024 <= self.port <= 65535 or not 0 <= self.seed_ratio <= 100:
+            raise ValueError("Porta ou proporção de compartilhamento inválida.")
 
     def network(self, addresses=()):
         mapping = self.router_mapping and not self.privacy and not self.vpn
-        policy = int(lt.enc_policy.forced if self.encrypted_only else lt.enc_policy.enabled)
+        policy = int({"off": lt.enc_policy.disabled, "prefer": lt.enc_policy.enabled,
+                      "require": lt.enc_policy.forced}[self.encryption])
         settings = {
             "listen_interfaces": f"0.0.0.0:{self.port},[::]:{self.port}",
+            "max_retry_port_bind": 0 if self.strict_port else 10,
+            "listen_system_port_fallback": not self.strict_port,
+            "apply_ip_filter_to_trackers": True,
             "upload_rate_limit": self.upload_kib * 1024,
             "connections_limit": self.connections,
             "torrent_connect_boost": min(48, self.connections),
@@ -57,12 +82,13 @@ class Preferences:
             "validate_https_trackers": True,
             "out_enc_policy": policy,
             "in_enc_policy": policy,
-            "allowed_enc_level": int(lt.enc_level.rc4 if self.encrypted_only else lt.enc_level.both),
-            "prefer_rc4": self.encrypted_only,
+            "allowed_enc_level": int(lt.enc_level.rc4 if self.encryption == "require" else lt.enc_level.both),
+            "prefer_rc4": self.encryption != "off",
         }
         if self.vpn:
             settings.update(
-                listen_interfaces=",".join(f"{ip}:{self.port}" for ip in addresses),
+                listen_interfaces=",".join(f"[{ip}]:{self.port}" if ":" in ip else f"{ip}:{self.port}"
+                                           for ip in addresses),
                 outgoing_interfaces=",".join(addresses) or "127.0.0.1",
                 enable_outgoing_tcp=bool(addresses), enable_incoming_tcp=bool(addresses),
                 enable_outgoing_utp=bool(addresses), enable_incoming_utp=bool(addresses),
@@ -81,6 +107,7 @@ class Record:
     paused: bool = False
     completed: bool = False
     scan: str = ""
+    target_reached: bool = False
 
 
 @dataclass
@@ -150,6 +177,7 @@ class Snapshot:
     seeds: int = 0
     warning: str = ""
     scan: str = ""
+    ratio: float = 0
 
 
 class Engine:
@@ -162,7 +190,7 @@ class Engine:
         self.preferences = Preferences(str(default_folder))
         if self.settings_file.exists():
             stored = json.loads(self.settings_file.read_text(encoding="utf-8"))
-            self.preferences = Preferences(**(asdict(self.preferences) | stored))
+            self.preferences = Preferences.from_settings(default_folder, stored)
 
         self.transfers: dict[str, Transfer] = {}
         self.by_handle: dict[lt.torrent_handle, str] = {}
@@ -175,6 +203,8 @@ class Engine:
         self.session = self._session()
         if self.index.exists():
             for item in json.loads(self.index.read_text(encoding="utf-8")):
+                if self.preferences.stop_finished and item.get("completed") and not item.get("paused"):
+                    item.setdefault("target_reached", True)
                 self._restore(Record(**item))
 
     @property
@@ -189,10 +219,10 @@ class Engine:
             except (RuntimeError, OSError):
                 pass
         if self.preferences.vpn:
-            # Only IPv4 addresses are selected. Do not allow IPv6 peer fallback.
             rules = lt.ip_filter()
-            rules.add_rule("::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 1)
-            if self.blocked:
+            if not any(":" in ip for ip in self.addresses):
+                rules.add_rule("::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 1)
+            if not any(":" not in ip for ip in self.addresses):
                 rules.add_rule("0.0.0.0", "255.255.255.255", 1)
             params.ip_filter = rules
         category = lt.alert.category_t
@@ -223,7 +253,20 @@ class Engine:
         write_json(self.index, [asdict(transfer.record) for transfer in self.transfers.values()])
 
     def _start(self, record: Record, params: lt.add_torrent_params):
-        params.save_path = record.folder
+        check_destination(record.folder)
+        if params.renamed_files:
+            raise ValueError(INVALID_PATH)
+        if params.ti is None:
+            # Magnet bootstrap must never request payload or access the user's target tree.
+            if record.magnet:
+                check_magnet(record.magnet)
+            params.save_path = str(self.state_dir / ("metadata-" + uuid4().hex))
+            params.flags |= FLAGS.upload_mode | FLAGS.default_dont_download
+            params.file_priorities = []
+            params.piece_priorities = []
+        else:
+            check_metadata(params.ti, record.folder)
+            params.save_path = record.folder
         params.flags |= FLAGS.duplicate_is_error
         params.flags |= FLAGS.apply_ip_filter
         params.flags &= ~FLAGS.auto_managed
@@ -250,7 +293,7 @@ class Engine:
             try:
                 self._start(record, lt.read_resume_data(resume.read_bytes()))
                 return
-            except (RuntimeError, OSError):
+            except (RuntimeError, OSError, ValueError):
                 pass
         try:
             params = (
@@ -258,7 +301,7 @@ class Engine:
                 else lt.load_torrent_file(str(self._file(record.identifier, "torrent")))
             )
             self._start(record, params)
-        except (RuntimeError, OSError) as error:
+        except (RuntimeError, OSError, ValueError) as error:
             self.transfers[record.identifier] = Transfer(record, restore_error=str(error))
 
     def add_magnet(self, magnet: str):
@@ -266,10 +309,13 @@ class Engine:
         if not magnet.lower().startswith("magnet:?"):
             raise ValueError("Cole um link que comece com magnet:? para adicionar o download.")
         magnet = "magnet:?" + magnet[8:]
+        check_magnet(magnet)
         try:
             params = lt.parse_magnet_uri(magnet)
         except RuntimeError as error:
             raise ValueError("O link magnet não contém um identificador BitTorrent válido.") from error
+        if params.name:
+            check_component(params.name)
         return self._add(params, magnet=magnet)
 
     def add_file(self, path: Path):
@@ -294,17 +340,16 @@ class Engine:
         record = Record(uuid4().hex, name, str(folder), magnet)
         folder.parent.mkdir(parents=True, exist_ok=True)
         original = self._file(record.identifier, "torrent")
-        if data is not None:
-            atomic_write(original, data)
         try:
             handle = self._start(record, params)
         except RuntimeError as error:
-            original.unlink(missing_ok=True)
             description = str(error).lower()
             if "already exists" in description or "duplicate" in description:
                 raise ValueError("Este torrent já está na sua lista de transferências.") from error
             raise
         try:
+            if data is not None:
+                atomic_write(original, data)
             self._save_index()
         except OSError:
             self.session.remove_torrent(handle)
@@ -317,20 +362,17 @@ class Engine:
     def configure(self, preferences: Preferences):
         Path(preferences.folder).mkdir(parents=True, exist_ok=True)
         old = self.preferences
-        restart = (old.privacy != preferences.privacy or old.encrypted_only != preferences.encrypted_only
-                   or old.vpn != preferences.vpn)
+        restart = (old.privacy != preferences.privacy or old.encryption != preferences.encryption
+                   or old.vpn != preferences.vpn or old.strict_port != preferences.strict_port)
         write_json(self.settings_file, asdict(preferences))
         if restart:
             self._restart(preferences, bound_addresses(preferences.vpn))
         else:
             self.session.apply_settings(preferences.network(self.addresses))
             self.preferences = preferences
-        if preferences.stop_finished and not old.stop_finished:
+        if (preferences.stop_finished, preferences.seed_ratio) != (old.stop_finished, old.seed_ratio):
             for transfer in self.transfers.values():
-                if transfer.record.completed:
-                    transfer.record.paused = True
-                    if transfer.handle is not None:
-                        transfer.handle.pause()
+                transfer.record.target_reached = False
             self._save_security()
 
     def _restart(self, preferences, addresses):
@@ -349,11 +391,15 @@ class Engine:
     def pause(self, identifier: str, paused: bool):
         transfer = self.transfers[identifier]
         old_pause = transfer.record.paused
+        old_target = transfer.record.target_reached
+        if not paused and transfer.record.completed and not self.preferences.seed_ratio:
+            transfer.record.target_reached = True
         transfer.record.paused = paused
         try:
             self._save_index()
         except OSError:
             transfer.record.paused = old_pause
+            transfer.record.target_reached = old_target
             raise
         if transfer.handle is not None:
             transfer.trend.reset()
@@ -377,7 +423,7 @@ class Engine:
 
     def _request_resume(self, flags):
         for identifier, transfer in self.transfers.items():
-            if transfer.handle is not None and identifier not in self.pending:
+            if transfer.metadata_named and transfer.handle is not None and identifier not in self.pending:
                 transfer.handle.save_resume_data(flags | RESUME_FLAGS.save_info_dict)
                 self.pending.add(identifier)
 
@@ -398,11 +444,13 @@ class Engine:
                         atomic_write(self._file(identifier, "resume"), lt.write_resume_data_buf(alert.params))
                     except OSError as error:
                         self.notice = f"Falha ao salvar o progresso: {error}"
-            elif isinstance(alert, (lt.torrent_finished_alert, lt.metadata_received_alert)):
+            elif isinstance(alert, lt.torrent_finished_alert):
                 identifier = self.by_handle.get(alert.handle)
-                if identifier is not None and identifier not in self.pending:
+                if identifier is not None and self.transfers[identifier].metadata_named and identifier not in self.pending:
                     alert.handle.save_resume_data(RESUME_FLAGS.save_info_dict)
                     self.pending.add(identifier)
+            elif isinstance(alert, lt.listen_failed_alert) and self.preferences.strict_port:
+                self.notice = f"Falha ao escutar na porta {self.preferences.port}. Confira a aba Geral."
 
     def poll(self):
         if self.preferences.vpn:
@@ -455,6 +503,7 @@ class Engine:
         if not status.is_finished:
             if record.completed and status.state == STATES.downloading:
                 record.completed = False
+                record.target_reached = False
                 record.scan = ""
                 transfer.flushing = None
                 transfer.scan_ready = False
@@ -464,9 +513,13 @@ class Engine:
             return ""
         if status.state not in (STATES.seeding, STATES.finished) or status.errc.value():
             return ""
-        if not record.completed:
+        reached = (self.preferences.stop_finished and not record.target_reached
+                   and share_ratio(status) >= self.preferences.seed_ratio)
+        if not record.completed or reached:
             record.completed = True
-            if self.preferences.stop_finished and not record.paused:
+            if reached:
+                record.target_reached = True
+            if reached and not record.paused:
                 transfer.handle.pause()
                 record.paused = True
             self._save_security()
@@ -519,8 +572,23 @@ class Engine:
         if status.has_metadata and not transfer.metadata_named:
             metadata = transfer.handle.torrent_file()
             if metadata is not None:
-                record.name = metadata.name()
-                transfer.metadata_named = True
+                # Re-add only after checking the original metadata and final paths.
+                old = transfer.handle
+                old.pause()
+                self.session.remove_torrent(old)
+                del self.by_handle[old]
+                transfer.handle = None
+                try:
+                    params = lt.parse_magnet_uri(record.magnet)
+                    params.ti = metadata
+                    handle = self._start(record, params)
+                except (OSError, ValueError, RuntimeError) as error:
+                    transfer.restore_error = str(error)
+                else:
+                    handle.save_resume_data(RESUME_FLAGS.save_info_dict)
+                    self.pending.add(record.identifier)
+                    self._save_security()
+                return self._snapshot(self.transfers[record.identifier], now)
         scan = self._security(transfer, status, now)
         done = status.is_finished
         error = status.errc.message() if status.errc.value() else ""
@@ -553,6 +621,7 @@ class Engine:
             status.total_wanted, status.download_payload_rate, status.upload_payload_rate,
             status.num_peers, eta, record.paused, error, True, done, status.num_seeds,
             (transfer.warning or "") if self.preferences.warn_files else "", scan,
+            share_ratio(status) if done else 0,
         )
 
     def close(self):

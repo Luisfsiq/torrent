@@ -12,19 +12,31 @@ Cada torrent usa uma subpasta dentro de `Downloads\Fluxo` por padrão. Use **Con
 
 ## Segurança
 
-Em **Configurações → Segurança**, as três opções de arquivos vêm ativadas. Elas também se aplicam às transferências antigas quando o Fluxo reconhece a conclusão pela primeira vez.
+Em **Configurações → Segurança**, as duas opções de arquivos vêm ativadas. Elas também se aplicam às transferências antigas quando o Fluxo reconhece a conclusão pela primeira vez.
 
 - **Avisos de arquivos** destacam o nome em amarelo quando os metadados indicam extensões de risco ou nomes suspeitos. Passe o mouse sobre o nome para ver exemplos. O Fluxo pede confirmação antes de abrir a pasta da transferência. A lista de extensões é parcial e não examina o conteúdo de arquivos compactados.
 - **Microsoft Defender** verifica uma pasta de cada vez, após a gravação do download. A coluna **Defender** mostra o andamento. **Concluída** também pode significar que o antivírus já tratou uma ameaça. **Atenção** indica falha ou ação necessária. Consulte **Segurança do Windows → Proteção contra vírus e ameaças → Histórico de proteção**. Para repetir a verificação, clique duas vezes no resultado. A ausência de alertas não garante a segurança do conteúdo.
-- **Pausar o compartilhamento ao concluir** pausa a transferência assim que o Fluxo detecta a conclusão. Ainda pode haver upload durante o download e até a pausa. Para voltar a compartilhar, selecione a transferência e clique em **Retomar**.
+A verificação de caminhos está sempre ativa. O Fluxo examina os nomes originais e os destinos no Windows. Recusa componentes como `..`, caminhos absolutos, nomes reservados, fluxos alternativos, links simbólicos, junções e arquivos com vários links físicos. Para links magnet, primeiro confere o nome informado e busca os metadados com o download de conteúdo desativado. Só libera o conteúdo após validar os caminhos. Também confere os metadados ao restaurar a fila.
 
-As três opções de rede são independentes e vêm desligadas.
+### Rede
 
-- **Modo de privacidade** reduz a identificação do cliente e desativa DHT, troca de pares (PEX), descoberta local e mapeamento automático de portas. Links magnet sem rastreadores podem ficar sem pares. O endereço IP continua visível aos participantes da transferência.
-- **Exigir criptografia** restringe as conexões entre pares ao modo criptografado do protocolo BitTorrent (MSE/RC4). Esse mecanismo é limitado, pode reduzir a velocidade e não protege todo o tráfego, como consultas DNS ou anúncios a rastreadores.
-- **Usar somente o adaptador selecionado** vincula as conexões do libtorrent aos endereços IPv4 ativos do adaptador escolhido e bloqueia pares IPv6. Conecte a VPN antes de abrir o Fluxo pela primeira vez, pois downloads antigos podem retomar antes da configuração. Selecione o adaptador virtual da VPN e salve. O rodapé mostra o adaptador. Se ele desaparecer ou perder o IPv4, o Fluxo suspende a rede e aguarda seu retorno. Pausas manuais são preservadas. Se o adaptador for renomeado ou reinstalado, talvez seja necessário selecioná-lo de novo.
+- **Desativar descoberta de pares por DHT, PEX e LSD** substitui o antigo modo de privacidade e preserva a escolha anterior. Também reduz a identificação do cliente e desativa o mapeamento automático de portas. Links sem rastreadores podem ficar sem pares. **Seu IP continua visível aos pares.**
+- **Criptografia entre pares (MSE/PE)** oferece três modos. **Desativada** só aceita conexões sem criptografia do protocolo. **Preferir criptografia** é o padrão e permite conexões sem criptografia. **Exigir criptografia** só aceita conexões com RC4 e pode reduzir a quantidade de pares. Essa proteção é limitada e não cobre DNS ou anúncios a rastreadores. A antiga opção marcada migra para **Exigir** e a desmarcada para **Preferir**.
+- **Usar somente o adaptador selecionado** vincula a escuta e a saída do libtorrent aos endereços IPv4 e IPv6 do adaptador. Se faltar uma família de endereços, bloqueia os pares dessa família. Sem nenhum endereço utilizável, suspende a rede até a reconexão. Pausas manuais são preservadas. A vinculação desliga a descoberta local e o mapeamento automático de portas.
 
-O Fluxo verifica o adaptador aproximadamente a cada segundo. Ele não valida se o túnel continua ativo com o adaptador disponível, nem controla o DNS do Windows ou o roteamento do sistema. Mantenha o bloqueio de rede da VPN (kill switch) ativado. A vinculação também desliga a descoberta local e o mapeamento automático de portas.
+Conecte a VPN antes de abrir o Fluxo pela primeira vez, pois downloads antigos podem retomar antes da configuração. Selecione o adaptador virtual da VPN e salve. O rodapé mostra o adaptador escolhido. Se ele for renomeado ou reinstalado, talvez seja necessário selecioná-lo de novo.
+
+O Fluxo verifica o adaptador aproximadamente a cada segundo. Ele não valida se o túnel continua ativo com o adaptador disponível, nem controla o DNS do Windows ou o roteamento do sistema. Mantenha o bloqueio de rede da VPN (kill switch) ativado.
+
+## Porta de entrada e compartilhamento
+
+Em **Configurações → Geral**, marque **Não tentar outra porta se esta estiver ocupada** para limitar a escuta à porta escolhida. Se ela estiver indisponível, o Fluxo ainda pode iniciar conexões de saída.
+
+A pausa automática passou para **Geral → Compartilhamento**. A meta vale por transferência e só é aplicada após a conclusão.
+
+- **Imediatamente** (zero) mantém o padrão anterior. Pode haver upload durante o download. Pausar logo ao concluir reduz a disponibilidade para os outros participantes.
+- **1,00** mantém o compartilhamento até enviar o equivalente ao volume baixado. **2,00** corresponde ao dobro. O Fluxo usa os totais acumulados da transferência, incluindo o envio durante o download. Se não houver volume baixado registrado, usa o tamanho selecionado como base. Sem pares interessados, pode levar tempo indeterminado para chegar à meta.
+- Desmarque a pausa automática para compartilhar sem meta. Use **Retomar** para voltar a compartilhar após uma pausa. Passe o mouse sobre o estado de uma transferência concluída para consultar a proporção atual. A contagem local pode diferir da usada pelo rastreador.
 
 ## Velocidade e conexões
 

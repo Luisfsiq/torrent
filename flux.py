@@ -13,14 +13,14 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QPushButton, QSizePolicy, QSpinBox, QStackedWidget,
     QStyledItemDelegate, QTableView, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from engine import Engine, Preferences, Snapshot
 from flux_style import STYLE
-from security import adapters
+from security import adapters, check_destination
 
 
 STATUS = {
@@ -188,6 +188,8 @@ class TransferModel(QAbstractTableModel):
                 return detail
             if column == 5 and not item.error:
                 return f"Pares conectados: {item.peers}\nCom o arquivo completo: {item.seeds}"
+            if column == 2 and item.done and not item.error:
+                return f"Proporção enviada (ratio) · {item.ratio:.2f}".replace(".", ",")
             detail = "\n\n".join(filter(None, (item.error or item.name, item.warning)))
             return "<qt>" + escape(detail).replace("\n", "<br>") + "</qt>"
         if role == Qt.ItemDataRole.ForegroundRole:
@@ -242,7 +244,7 @@ class SettingsDialog(QDialog):
     def __init__(self, preferences: Preferences, parent):
         super().__init__(parent)
         self.setWindowTitle("Configurações")
-        self.setMinimumWidth(600)
+        self.setMinimumWidth(630)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(18, 18, 18, 16)
         outer.setSpacing(16)
@@ -264,6 +266,9 @@ class SettingsDialog(QDialog):
         self.port.setRange(1024, 65535)
         self.port.setValue(preferences.port)
         layout.addRow("Porta de entrada", self.port)
+        self.strict_port = QCheckBox("Não tentar outra porta se esta estiver ocupada")
+        self.strict_port.setChecked(preferences.strict_port)
+        layout.addRow("", self.strict_port)
         self.connections = QSpinBox()
         self.connections.setRange(40, 1000)
         self.connections.setValue(preferences.connections)
@@ -277,6 +282,23 @@ class SettingsDialog(QDialog):
         self.mapping = QCheckBox("Tentar abrir a porta no roteador via UPnP ou NAT-PMP")
         self.mapping.setChecked(preferences.router_mapping)
         layout.addRow("Acesso de entrada", self.mapping)
+        layout.addRow(label("Compartilhamento", "section"))
+        self.stop_finished = QCheckBox("Pausar após o download quando atingir a meta")
+        self.stop_finished.setChecked(preferences.stop_finished)
+        layout.addRow(self.stop_finished)
+        self.seed_ratio = QDoubleSpinBox()
+        self.seed_ratio.setRange(0, 100)
+        self.seed_ratio.setDecimals(2)
+        self.seed_ratio.setSingleStep(.25)
+        self.seed_ratio.setSpecialValueText("Imediatamente")
+        self.seed_ratio.setValue(preferences.seed_ratio)
+        self.seed_ratio.setEnabled(preferences.stop_finished)
+        self.stop_finished.toggled.connect(self.seed_ratio.setEnabled)
+        layout.addRow("Proporção de envio (ratio)", self.seed_ratio)
+        note = label("Com meta 1,00, você envia o equivalente ao que baixou. Pausar imediatamente "
+                     "reduz a disponibilidade para outros pares. Confira as regras do seu rastreador.", "caption")
+        note.setWordWrap(True)
+        layout.addRow(note)
 
         security = QWidget()
         tabs.addTab(security, "Segurança")
@@ -298,27 +320,36 @@ class SettingsDialog(QDialog):
         options.addWidget(label("Arquivos", "section"))
         self.warn_files = option("Avisar sobre executáveis, scripts e nomes suspeitos", preferences.warn_files)
         self.defender = option("Verificar a pasta com o Microsoft Defender ao concluir", preferences.defender)
-        self.stop_finished = option("Pausar o compartilhamento ao concluir", preferences.stop_finished)
         options.addSpacing(5)
         options.addWidget(label("Rede", "section"))
-        self.privacy = option("Modo de privacidade", preferences.privacy)
-        hint("Reduz a identificação do cliente e desativa DHT, PEX, descoberta local e abertura de "
-             "portas. Links sem rastreadores podem não iniciar. Seu IP continua visível aos pares.")
-        self.encrypted_only = option("Exigir criptografia do protocolo entre pares", preferences.encrypted_only)
-        hint("Pode reduzir a velocidade e o número de pares. A criptografia do BitTorrent é limitada.")
+        self.privacy = option("Desativar descoberta de pares por DHT, PEX e LSD", preferences.privacy)
+        options.addWidget(label("Seu IP continua visível aos pares.", "warning"))
+        hint("Também desativa a abertura automática de portas e reduz a identificação do cliente. "
+             "Links sem rastreadores podem não iniciar.")
+        crypt = QHBoxLayout()
+        crypt.addWidget(label("Criptografia entre pares (MSE/PE)"))
+        self.encryption = QComboBox()
+        self.encryption.setAccessibleName("Criptografia entre pares")
+        for text, mode in (("Desativada", "off"), ("Preferir criptografia", "prefer"),
+                           ("Exigir criptografia", "require")):
+            self.encryption.addItem(text, mode)
+        self.encryption.setCurrentIndex(self.encryption.findData(preferences.encryption))
+        crypt.addWidget(self.encryption, 1)
+        options.addLayout(crypt)
+        hint("Preferir aceita conexões sem criptografia. Exigir usa RC4 e pode reduzir o número de pares.")
         self.vpn = option("Usar somente o adaptador selecionado (VPN)", bool(preferences.vpn))
         self.interface = QComboBox()
         self.interface.setAccessibleName("Adaptador da VPN")
         self.interface.addItem("Escolha o adaptador da sua VPN…", "")
         for adapter in sorted(adapters(), key=lambda a: (not a.addresses, a.name)):
-            state = "disponível" if adapter.addresses else "sem IPv4 ativo"
+            state = adapter.families or "sem IP disponível"
             self.interface.addItem(f"{adapter.name} · {state}", adapter.key)
         if preferences.vpn and self.interface.findData(preferences.vpn) < 0:
             self.interface.addItem(f"{preferences.vpn.partition('|')[2]} · ausente", preferences.vpn)
         self.interface.setCurrentIndex(self.interface.findData(preferences.vpn))
         options.addWidget(self.interface)
-        hint("O Fluxo aguarda se o adaptador perder o IPv4. Confirme que selecionou a VPN e mantenha "
-             "o bloqueio de rede (kill switch) dela ligado. O Fluxo não verifica o estado do túnel.")
+        hint("O Fluxo bloqueia IPv4 ou IPv6 se faltar o respectivo endereço no adaptador. Sem ambos, "
+             "aguarda a VPN. Mantenha o kill switch ligado. O Fluxo não verifica o estado do túnel.")
         options.addStretch()
         self.vpn.toggled.connect(self.update_network_options)
         self.privacy.toggled.connect(self.update_network_options)
@@ -348,10 +379,10 @@ class SettingsDialog(QDialog):
         return Preferences(
             str(folder), self.port.value(), self.upload.value(), self.connections.value(),
             router_mapping=self.mapping.isChecked(), privacy=self.privacy.isChecked(),
-            encrypted_only=self.encrypted_only.isChecked(),
+            encryption=self.encryption.currentData(), strict_port=self.strict_port.isChecked(),
             vpn=self.interface.currentData() if self.vpn.isChecked() else "",
             warn_files=self.warn_files.isChecked(), defender=self.defender.isChecked(),
-            stop_finished=self.stop_finished.isChecked(),
+            stop_finished=self.stop_finished.isChecked(), seed_ratio=self.seed_ratio.value(),
         )
 
 
@@ -556,6 +587,8 @@ class MainWindow(QMainWindow):
         self.summary.setText(f"{len(self.items)} na lista · {active} em andamento")
         port = self.engine.session.listen_port()
         network = f"●  Porta de escuta {port}" if port else "○  Aguardando porta de escuta"
+        if not port and self.engine.preferences.strict_port:
+            network = f"○  Sem escuta na porta {self.engine.preferences.port}"
         if self.engine.blocked:
             network = "⏸  Rede bloqueada · aguardando adaptador da VPN"
         elif self.engine.preferences.vpn:
@@ -612,7 +645,7 @@ class MainWindow(QMainWindow):
         item = self.selected()
         self.pause_button.setEnabled(bool(item and item.available and not item.paused and not item.error))
         self.resume_button.setEnabled(bool(item and item.available and (item.paused or item.error)))
-        self.open_button.setEnabled(bool(item))
+        self.open_button.setEnabled(bool(item and item.available))
         self.remove_button.setEnabled(bool(item))
 
     def show_feedback(self, message):
@@ -719,7 +752,12 @@ class MainWindow(QMainWindow):
 
     def open_selected(self):
         item = self.selected()
-        if item:
+        if item and item.available:
+            try:
+                check_destination(item.folder)
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, "Pasta indisponível", str(error))
+                return
             warnings = [item.warning] if item.warning else []
             if item.scan in ("pending", "running", "failed"):
                 warnings.append(SCANS[item.scan][1])
